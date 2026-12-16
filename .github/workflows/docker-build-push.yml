@@ -1,0 +1,131 @@
+# MJQ: builds our fork's backend image into the production account's ECR
+# (mjq-prod/rybbit-backend), following docs-devops' new-service playbook. The
+# fork carries changes upstream doesn't have yet (TLS for Postgres and Redis),
+# which the managed RDS and ElastiCache in MJQ-prod need. The dashboard (client)
+# image is unchanged, so it stays upstream's ghcr.io/rybbit-io/rybbit-client.
+#
+# Push to master and manual runs only, never pull requests: this repo is a
+# public fork, and the role it assumes trusts every myjobquote repository.
+
+name: Build and Push to ECR
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-west-2
+  AWS_ROLE_ARN: arn:aws:iam::291483628898:role/GITHUB_OIDC_ROLE_DO_NOT_DELETE
+  ECR_REPOSITORY: mjq-prod/rybbit-backend
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2.1.6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.2.0
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7.3.0
+        with:
+          # As upstream's docker-compose.yml builds it: the repo root, for the
+          # pnpm workspace (shared/ and the lockfile).
+          context: .
+          file: ./server/Dockerfile
+          sbom: true
+          provenance: mode=max
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=backend-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=backend-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifest:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4.3.0
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2.1.6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.2.0
+
+      # <branch>-<full sha> is the immutable tag for argocd-image-updater to
+      # track (master-<sha> for normal builds); latest is for manual pulls.
+      - name: Create and push multi-arch manifest
+        working-directory: /tmp/digests
+        env:
+          IMAGE: ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+        run: |
+          # A tag can't contain "/", so feat/x builds as feat-x-<sha>.
+          tag="${GITHUB_REF_NAME//\//-}-${GITHUB_SHA}"
+          docker buildx imagetools create \
+            -t "$IMAGE:latest" \
+            -t "$IMAGE:$tag" \
+            $(printf "$IMAGE@sha256:%s " *)
+          {
+            echo "### Image pushed"
+            echo "\`$IMAGE:$tag\`"
+          } >> "$GITHUB_STEP_SUMMARY"
