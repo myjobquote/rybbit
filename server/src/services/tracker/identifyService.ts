@@ -9,6 +9,7 @@ import { identityBackfillQueue } from "./identityBackfillQueue.js";
 import { userIdService } from "../userId/userIdService.js";
 import { resolveClientIp } from "./resolveClientIp.js";
 import { isTrustedServerSideIngestion } from "./trackingRequest.js";
+import { buildTraitsUpdate } from "./identifyTraits.js";
 import { createServiceLogger } from "../../lib/logger/logger.js";
 
 const logger = createServiceLogger("identify-service");
@@ -147,25 +148,15 @@ export async function handleIdentify(request: FastifyRequest, reply: FastifyRepl
     // Atomic upsert: merge non-null traits and remove keys explicitly set to null.
     if (traits && Object.keys(traits).length > 0) {
       try {
-        const filteredTraits = Object.fromEntries(Object.entries(traits).filter(([_, v]) => v !== null));
-        const nullKeys = Object.entries(traits)
-          .filter(([_, v]) => v === null)
-          .map(([k]) => k);
-
-        // When nullKeys is empty, drizzle serializes [] as `()` which is invalid
-        // Postgres array literal syntax. Skip the subtract clause in that case.
-        const traitsExpr =
-          nullKeys.length > 0
-            ? sql`(${userProfiles.traits} - ${nullKeys}::text[]) || ${JSON.stringify(filteredTraits)}::jsonb`
-            : sql`${userProfiles.traits} || ${JSON.stringify(filteredTraits)}::jsonb`;
+        const { insertTraits, updateExpression } = buildTraitsUpdate(traits);
 
         await db
           .insert(userProfiles)
-          .values({ siteId, userId: user_id, traits: filteredTraits })
+          .values({ siteId, userId: user_id, traits: insertTraits })
           .onConflictDoUpdate({
             target: [userProfiles.siteId, userProfiles.userId],
             set: {
-              traits: traitsExpr,
+              traits: updateExpression,
               updatedAt: sql`now()`,
             },
           });
