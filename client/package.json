@@ -59,7 +59,7 @@
     "@types/country-flag-icons": "1.2.2",
     "@types/papaparse": "^5.5.0",
     "@uidotdev/usehooks": "2.4.1",
-    "axios": "^1.21.1",
+    "axios": "^1.22.0",
     "better-auth": "1.7.25",
     "better-call": "1.4.5",
     "class-variance-authority": "0.7.1",
